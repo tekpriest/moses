@@ -28,7 +28,14 @@ impl DomainResolution {
         now_unix_seconds
             >= self
                 .resolved_at_unix_seconds
-                .saturating_add(refresh_interval_seconds)
+                .saturating_add(self.refresh_after_seconds(refresh_interval_seconds))
+    }
+
+    pub fn refresh_after_seconds(&self, refresh_interval_seconds: u64) -> u64 {
+        self.dns_ttl_seconds
+            .map_or(refresh_interval_seconds, |ttl| {
+                u64::from(ttl).min(refresh_interval_seconds)
+            })
     }
 }
 
@@ -100,7 +107,7 @@ fn build_resolution(
 mod tests {
     use std::net::IpAddr;
 
-    use super::{ResolutionPlan, build_resolution, plan_resolution};
+    use super::{DomainResolution, ResolutionPlan, build_resolution, plan_resolution};
 
     #[test]
     fn wildcard_patterns_require_observed_hostnames_instead_of_subnet_expansion() {
@@ -130,8 +137,27 @@ mod tests {
         assert_eq!(resolution.addresses.len(), 2);
         assert_eq!(resolution.resolved_at_unix_seconds, 1_700_000_000);
         assert_eq!(resolution.dns_ttl_seconds, None);
+        assert_eq!(resolution.refresh_after_seconds(300), 300);
         assert!(!resolution.refresh_due(1_700_000_299, 300));
         assert!(resolution.refresh_due(1_700_000_300, 300));
+    }
+
+    #[test]
+    fn resolver_ttl_shortens_but_never_extends_the_configured_refresh_interval() {
+        let mut resolution = DomainResolution {
+            domain: "api.company.com".to_owned(),
+            addresses: vec!["192.0.2.10".parse::<IpAddr>().unwrap()],
+            resolved_at_unix_seconds: 1_700_000_000,
+            dns_ttl_seconds: Some(60),
+        };
+        assert_eq!(resolution.refresh_after_seconds(300), 60);
+        assert!(!resolution.refresh_due(1_700_000_059, 300));
+        assert!(resolution.refresh_due(1_700_000_060, 300));
+
+        resolution.dns_ttl_seconds = Some(900);
+        assert_eq!(resolution.refresh_after_seconds(300), 300);
+        resolution.dns_ttl_seconds = Some(0);
+        assert!(resolution.refresh_due(1_700_000_000, 300));
     }
 
     #[test]
