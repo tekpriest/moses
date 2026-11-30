@@ -1,6 +1,6 @@
 # Moses
 
-Moses is a macOS CLI for developing domain-based split tunneling with the OpenVPN 2 command-line client. **Milestones 1 and the connection/network-discovery portions of Milestones 2–3 are implemented.** Moses can supervise an OpenVPN tunnel and inspect its interface and physical server path, but does not yet route configured domains or manage DNS.
+Moses is a macOS CLI for developing domain-based split tunneling with the OpenVPN 2 command-line client. The foundation, connection lifecycle, network discovery, DNS resolver component, and host-route engine are implemented. Moses can supervise an OpenVPN tunnel and has isolated DNS/routing components, but does not yet automatically resolve configured domains, apply routes, or manage DNS policy.
 
 ## Requirements
 
@@ -71,7 +71,7 @@ Configured domains are validated as ASCII DNS names (including optional `*.` lef
 
 Moses never logs or displays profile contents. Import copies external material (which may include private keys or credentials), so protect the managed configuration directory and its backups. The initial importer handles common file-bearing OpenVPN directives and recursively referenced `config` files; it rejects missing/non-regular references and unsupported extra arguments on `config` rather than silently weakening the profile.
 
-No DNS query policy or domain-route manipulation is active yet. Future domain-to-IP host routing cannot provide strict hostname isolation when different domains share a CDN address, and it cannot control applications using hardcoded IPs or DNS-over-HTTPS. A layer-7 proxy may be needed for strict hostname-based policy. The later implementation must preserve the OpenVPN server's physical route, independently verify IPv4 and IPv6, and only remove routes Moses can prove it owns. The OpenVPN management port setting must remain `0`; Moses uses a private Unix socket instead of a TCP management listener.
+No DNS query policy or automatic domain-route manipulation is active through the CLI yet; `sync` remains unavailable until DNS egress can be verified. The route component uses exact host routes, a private atomic ownership registry, and a lock; it will not replace an existing route and removes a recorded route only while its destination, interface, and gateway still match. macOS does not identify which process created a route, so an identical route recreated by another process cannot be distinguished perfectly; on any observed mismatch Moses leaves it untouched and reports lost ownership. Future domain-to-IP host routing cannot provide strict hostname isolation when different domains share a CDN address, and it cannot control applications using hardcoded IPs or DNS-over-HTTPS. A layer-7 proxy may be needed for strict hostname-based policy. The OpenVPN server's physical route and IPv4/IPv6 paths must remain independently verified. The OpenVPN management port setting must remain `0`; Moses uses a private Unix socket instead of a TCP management listener.
 
 ## Milestones
 
@@ -79,7 +79,7 @@ No DNS query policy or domain-route manipulation is active yet. Future domain-to
 2. **Connection lifecycle — implemented:** supervised OpenVPN subprocess, management socket state/control, graceful stop, reconnect request, and runtime lock/state.
 3. **Network discovery — implemented:** dynamic tunnel interface matching, physical IPv4/IPv6 default route inspection, and VPN server endpoint path verification; discovery uses live macOS command output and is currently validated with parser fixtures.
 4. **DNS — resolver component implemented, integration pending:** exact-name system resolver lookup, dual-stack address collection, de-duplication, wildcard deferral, and TTL-aware refresh scheduling when a resolver provides a TTL (otherwise the configured interval is used). DNS is deliberately not run automatically until egress/leak policy is verifiable; macOS `getaddrinfo` does not expose CNAME chains or TTLs.
-5. **Route planning — partial:** pure host-route intents coalesce IPs shared by domains and retain owners; no route-table commands or ownership ledger are enabled yet.
+5. **Host-route engine — implemented as an isolated component, integration pending:** injectible route backend with macOS IPv4/IPv6 host-route commands, a private atomic ownership registry, a reconciliation lock, shared-address owner tracking, and guarded cleanup. All route tests use a fake backend; no real host routing table was modified. It is not yet invoked by `connect` or `sync`.
 6. DNS/route reconciliation.
 7. **Recovery — partial:** orphaned OpenVPN process/socket recovery is implemented; route recovery and broader production hardening remain pending.
 8. Full operating, security, and troubleshooting documentation.
