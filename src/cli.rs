@@ -6,9 +6,11 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::{Config, default_config_path, expand_home},
-    connection,
+    connection, network,
     openvpn::OpenVpnBinary,
     profile,
+    routing::{MacRouteBackend, route_registry_status, verify_owned_host_routes},
+    sync,
 };
 
 #[derive(Debug, Parser)]
@@ -145,8 +147,23 @@ pub async fn run() -> Result<()> {
                         println!("VPN interface: {}", network.vpn_interface);
                         println!("VPN peer: {}", display_optional_ip(network.vpn_peer));
                         println!(
-                            "VPN server endpoint: {} via {}",
-                            network.vpn_server, network.server_interface
+                            "VPN address families: IPv4 {}, IPv6 {}",
+                            if network.vpn_ipv4_supported {
+                                "available"
+                            } else {
+                                "unavailable"
+                            },
+                            if network.vpn_ipv6_supported {
+                                "available"
+                            } else {
+                                "unavailable"
+                            }
+                        );
+                        println!(
+                            "VPN server endpoint: {} via {} (gateway {})",
+                            network.vpn_server,
+                            network.server_interface,
+                            display_optional_ip(network.server_gateway)
                         );
                         println!(
                             "Physical interface: {} (gateway {})",
@@ -176,7 +193,66 @@ pub async fn run() -> Result<()> {
                 display_optional_path(config.openvpn.profile.as_deref())
             );
             println!("Configured domains: {}", config.domains.include.len());
-            println!("Domain routes and DNS policy: not implemented yet");
+            println!(
+                "DNS policy: {}",
+                if config.dns.prevent_dns_leaks {
+                    "queries scoped to the VPN interface"
+                } else {
+                    "system resolver (DNS leak prevention disabled)"
+                }
+            );
+            let route_state = route_registry_status(&runtime_dir.join("routes.toml"))?;
+            println!(
+                "Last successful synchronization: {}",
+                route_state.last_successful_sync_unix_seconds.map_or_else(
+                    || "never".to_owned(),
+                    |timestamp| format!("Unix time {timestamp}")
+                )
+            );
+            println!(
+                "IPv4 domain routes: {}",
+                route_state
+                    .routes
+                    .iter()
+                    .filter(|route| route.address.is_ipv4())
+                    .count()
+            );
+            println!(
+                "IPv6 domain routes: {}",
+                route_state
+                    .routes
+                    .iter()
+                    .filter(|route| route.address.is_ipv6())
+                    .count()
+            );
+            if route_state.routes.is_empty() {
+                println!("Installed domain routes: none");
+            } else {
+                for route in route_state.routes {
+                    println!(
+                        "{} via {} for {}",
+                        route.address,
+                        route.interface,
+                        route.domains.join(", ")
+                    );
+                }
+            }
+            let verified_routes =
+                verify_owned_host_routes(&runtime_dir.join("routes.toml"), &MacRouteBackend)
+                    .await?;
+            let inconsistencies = verified_routes
+                .iter()
+                .filter(|verification| !verification.matches)
+                .collect::<Vec<_>>();
+            println!("Routing inconsistencies: {}", inconsistencies.len());
+            for verification in inconsistencies {
+                println!(
+                    "{} expected on {} but observed {:?}",
+                    verification.expected.address,
+                    verification.expected.interface,
+                    verification.observed
+                );
+            }
         }
         Command::Connect => {
             require_admin_privileges().await?;
@@ -187,23 +263,19 @@ pub async fn run() -> Result<()> {
                 binary.version,
                 binary.path.display()
             );
-            connection::connect(
-                &binary,
-                &profile_path,
-                &runtime_dir,
-                config.openvpn.persist_tun,
-            )
-            .await?;
+            connection::connect(&binary, &profile_path, &runtime_dir, &config).await?;
         }
         Command::Disconnect => {
-            if connection::disconnect(&runtime_dir).await? {
+            require_admin_privileges().await?;
+            if connection::disconnect(&runtime_dir, config.routing.restore_on_disconnect).await? {
                 println!("Managed OpenVPN connection stopped");
             } else {
                 println!("No managed OpenVPN connection is active");
             }
         }
         Command::Recover => {
-            if connection::recover(&runtime_dir).await? {
+            require_admin_privileges().await?;
+            if connection::recover(&runtime_dir, config.routing.restore_on_disconnect).await? {
                 println!("Orphaned OpenVPN process stopped and stale Moses state removed");
             } else {
                 println!("No stale Moses runtime state found");
@@ -214,7 +286,36 @@ pub async fn run() -> Result<()> {
             println!("Requested an OpenVPN reconnect");
         }
         Command::Sync => {
-            bail!("DNS and domain-route synchronization are not implemented yet")
+            require_admin_privileges().await?;
+            let status = connection::status(&runtime_dir)
+                .await?
+                .context("no managed OpenVPN connection is active; run `moses connect` first")?;
+            if status.state != "CONNECTED" {
+                bail!("OpenVPN is not in CONNECTED state; refusing domain-route synchronization");
+            }
+            let network_info = status
+                .network
+                .context("managed connection has no verified network snapshot")?;
+            network::verify_active(&network_info).await?;
+            if !config.dns.prevent_dns_leaks {
+                eprintln!(
+                    "WARNING: DNS leak prevention is disabled; the system resolver may send configured-domain lookups outside the VPN."
+                );
+            }
+            let report =
+                sync::sync_configured_domains(&config, &network_info, &runtime_dir).await?;
+            println!("Resolved {} configured domains", report.resolved_domains);
+            println!("Added {} host routes", report.routes.added.len());
+            println!(
+                "Removed {} stale Moses-owned host routes",
+                report.routes.removed.len()
+            );
+            if !report.routes.ownership_lost.is_empty() {
+                eprintln!(
+                    "WARNING: ownership changed for {} routes; those routes were left untouched",
+                    report.routes.ownership_lost.len()
+                );
+            }
         }
     }
 

@@ -7,3 +7,4 @@ pub mod network;
 pub mod openvpn;
 pub mod profile;
 pub mod routing;
+pub mod sync;

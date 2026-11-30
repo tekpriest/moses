@@ -32,6 +32,8 @@ pub struct OwnedHostRoute {
     pub address: IpAddr,
     pub interface: String,
     pub gateway: Option<IpAddr>,
+    #[serde(default)]
+    pub gateway_description: Option<String>,
     pub domains: Vec<String>,
 }
 
@@ -43,10 +45,25 @@ pub struct RouteReconcileReport {
     pub ownership_lost: Vec<IpAddr>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RouteRegistryStatus {
+    pub last_successful_sync_unix_seconds: Option<u64>,
+    pub routes: Vec<OwnedHostRoute>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteVerification {
+    pub expected: OwnedHostRoute,
+    pub observed: Option<RouteSummary>,
+    pub matches: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct RouteRegistry {
     version: u32,
     routes: Vec<OwnedHostRoute>,
+    #[serde(default)]
+    last_successful_sync_unix_seconds: Option<u64>,
 }
 
 impl Default for RouteRegistry {
@@ -54,6 +71,7 @@ impl Default for RouteRegistry {
         Self {
             version: ROUTE_REGISTRY_VERSION,
             routes: Vec::new(),
+            last_successful_sync_unix_seconds: None,
         }
     }
 }
@@ -62,7 +80,7 @@ impl Default for RouteRegistry {
 pub trait RouteBackend {
     async fn lookup(&self, address: IpAddr) -> Result<Option<RouteSummary>>;
     async fn add_host_route(&self, address: IpAddr, interface: &str) -> Result<()>;
-    async fn delete_host_route(&self, address: IpAddr) -> Result<()>;
+    async fn delete_host_route(&self, address: IpAddr, interface: &str) -> Result<()>;
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -103,13 +121,14 @@ impl RouteBackend for MacRouteBackend {
         run_route_mutation(&arguments, "add", address).await
     }
 
-    async fn delete_host_route(&self, address: IpAddr) -> Result<()> {
+    async fn delete_host_route(&self, address: IpAddr, interface: &str) -> Result<()> {
+        validate_interface_name(interface)?;
         let address_text = address.to_string();
         let mut arguments = vec!["delete"];
         if address.is_ipv6() {
             arguments.push("-inet6");
         }
-        arguments.extend(["-host", &address_text]);
+        arguments.extend(["-host", &address_text, "-interface", interface]);
         run_route_mutation(&arguments, "delete", address).await
     }
 }
@@ -133,6 +152,7 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
             Some(current)
                 if current.interface == owned.interface
                     && current.gateway == owned.gateway
+                    && current.gateway_description == owned.gateway_description
                     && keep =>
             {
                 if let Some(domains) = desired_domains {
@@ -148,9 +168,13 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
                 report.unchanged.push(owned.address);
             }
             Some(current)
-                if current.interface == owned.interface && current.gateway == owned.gateway =>
+                if current.interface == owned.interface
+                    && current.gateway == owned.gateway
+                    && current.gateway_description == owned.gateway_description =>
             {
-                backend.delete_host_route(owned.address).await?;
+                backend
+                    .delete_host_route(owned.address, &owned.interface)
+                    .await?;
                 registry
                     .routes
                     .retain(|record| record.address != owned.address);
@@ -191,6 +215,7 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
                     address,
                     interface: interface.to_owned(),
                     gateway: current.gateway,
+                    gateway_description: current.gateway_description,
                     domains: domains.into_iter().collect(),
                 });
                 write_registry(registry_path, &registry)?;
@@ -204,11 +229,88 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
         }
     }
 
+    registry.last_successful_sync_unix_seconds = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    );
+    write_registry(registry_path, &registry)?;
+    Ok(report)
+}
+
+pub async fn remove_owned_host_routes<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+) -> Result<RouteReconcileReport> {
+    let _lock = acquire_route_lock(registry_path)?;
+    let mut registry = read_registry(registry_path)?;
+    let mut report = RouteReconcileReport::default();
+    for owned in registry.routes.clone() {
+        match backend.lookup(owned.address).await? {
+            Some(current)
+                if current.interface == owned.interface
+                    && current.gateway == owned.gateway
+                    && current.gateway_description == owned.gateway_description =>
+            {
+                backend
+                    .delete_host_route(owned.address, &owned.interface)
+                    .await?;
+                report.removed.push(owned.address);
+                registry
+                    .routes
+                    .retain(|record| record.address != owned.address);
+            }
+            Some(_) => {
+                report.ownership_lost.push(owned.address);
+                registry
+                    .routes
+                    .retain(|record| record.address != owned.address);
+            }
+            None => {
+                report.removed.push(owned.address);
+                registry
+                    .routes
+                    .retain(|record| record.address != owned.address);
+            }
+        }
+        write_registry(registry_path, &registry)?;
+    }
     Ok(report)
 }
 
 pub fn owned_host_routes(registry_path: &Path) -> Result<Vec<OwnedHostRoute>> {
     Ok(read_registry(registry_path)?.routes)
+}
+
+pub fn route_registry_status(registry_path: &Path) -> Result<RouteRegistryStatus> {
+    let registry = read_registry(registry_path)?;
+    Ok(RouteRegistryStatus {
+        last_successful_sync_unix_seconds: registry.last_successful_sync_unix_seconds,
+        routes: registry.routes,
+    })
+}
+
+pub async fn verify_owned_host_routes<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+) -> Result<Vec<RouteVerification>> {
+    let registry = read_registry(registry_path)?;
+    let mut verified = Vec::with_capacity(registry.routes.len());
+    for expected in registry.routes {
+        let observed = backend.lookup(expected.address).await?;
+        let matches = observed.as_ref().is_some_and(|observed| {
+            observed.interface == expected.interface
+                && observed.gateway == expected.gateway
+                && observed.gateway_description == expected.gateway_description
+        });
+        verified.push(RouteVerification {
+            expected,
+            observed,
+            matches,
+        });
+    }
+    Ok(verified)
 }
 
 fn desired_route_map(desired: &[HostRouteIntent]) -> Result<BTreeMap<IpAddr, BTreeSet<String>>> {
@@ -303,17 +405,20 @@ fn acquire_route_lock(registry_path: &Path) -> Result<File> {
         .to_os_string();
     name.push(".lock");
     let path = parent.join(name);
-    if let Ok(metadata) = fs::symlink_metadata(&path)
-        && (metadata.file_type().is_symlink() || !metadata.is_file())
-    {
-        bail!("Moses route lock is not a regular file");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            bail!("Moses route lock is not a regular file");
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("could not inspect Moses route lock"),
     }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let file = options
         .open(&path)
@@ -378,20 +483,24 @@ fn validate_interface_name(interface: &str) -> Result<()> {
 fn parse_route_summary(output: &str) -> Result<RouteSummary> {
     let mut interface = None;
     let mut gateway = None;
+    let mut gateway_description = None;
     for line in output.lines().map(str::trim) {
         if let Some(value) = line.strip_prefix("interface:") {
             interface = Some(value.trim().to_owned());
         } else if let Some(value) = line.strip_prefix("gateway:") {
-            let value = value
-                .trim()
-                .split_once('%')
-                .map_or(value.trim(), |(ip, _)| ip);
+            let raw_value = value.trim();
+            gateway_description = Some(raw_value.to_owned());
+            let value = raw_value.split_once('%').map_or(raw_value, |(ip, _)| ip);
             gateway = value.parse().ok();
         }
     }
     let interface = interface.context("route output did not include an interface")?;
     validate_interface_name(&interface)?;
-    Ok(RouteSummary { interface, gateway })
+    Ok(RouteSummary {
+        interface,
+        gateway,
+        gateway_description,
+    })
 }
 
 async fn run_route_command(arguments: &[&str]) -> Result<std::process::Output> {
@@ -460,12 +569,15 @@ mod tests {
 
     use super::{
         HostRouteIntent, RouteBackend, owned_host_routes, parse_route_summary, plan_host_routes,
-        reconcile_host_routes,
+        reconcile_host_routes, verify_owned_host_routes,
     };
+
+    type FakeRouteMap = BTreeMap<IpAddr, (String, Option<IpAddr>, Option<String>)>;
 
     #[derive(Default)]
     struct FakeRoutes {
-        routes: Mutex<BTreeMap<IpAddr, (String, Option<IpAddr>)>>,
+        routes: Mutex<FakeRouteMap>,
+        deleted_routes: Mutex<Vec<(IpAddr, String)>>,
     }
 
     impl FakeRoutes {
@@ -474,10 +586,21 @@ mod tests {
         }
 
         fn insert_with_gateway(&self, address: IpAddr, interface: &str, gateway: Option<IpAddr>) {
+            let description = gateway.map(|gateway| gateway.to_string());
+            self.insert_with_signature(address, interface, gateway, description);
+        }
+
+        fn insert_with_signature(
+            &self,
+            address: IpAddr,
+            interface: &str,
+            gateway: Option<IpAddr>,
+            description: Option<String>,
+        ) {
             self.routes
                 .lock()
                 .unwrap()
-                .insert(address, (interface.to_owned(), gateway));
+                .insert(address, (interface.to_owned(), gateway, description));
         }
 
         fn interface(&self, address: IpAddr) -> Option<String> {
@@ -485,21 +608,19 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get(&address)
-                .map(|(interface, _)| interface.clone())
+                .map(|(interface, _, _)| interface.clone())
         }
     }
 
     impl RouteBackend for FakeRoutes {
         async fn lookup(&self, address: IpAddr) -> Result<Option<crate::network::RouteSummary>> {
-            Ok(self
-                .routes
-                .lock()
-                .unwrap()
-                .get(&address)
-                .map(|(interface, gateway)| crate::network::RouteSummary {
+            Ok(self.routes.lock().unwrap().get(&address).map(
+                |(interface, gateway, description)| crate::network::RouteSummary {
                     interface: interface.clone(),
                     gateway: *gateway,
-                }))
+                    gateway_description: description.clone(),
+                },
+            ))
         }
 
         async fn add_host_route(&self, address: IpAddr, interface: &str) -> Result<()> {
@@ -507,17 +628,25 @@ mod tests {
             if routes.contains_key(&address) {
                 bail!("route already exists");
             }
-            routes.insert(address, (interface.to_owned(), None));
+            routes.insert(address, (interface.to_owned(), None, None));
             Ok(())
         }
 
-        async fn delete_host_route(&self, address: IpAddr) -> Result<()> {
-            self.routes
+        async fn delete_host_route(&self, address: IpAddr, interface: &str) -> Result<()> {
+            let removed = self
+                .routes
                 .lock()
                 .unwrap()
                 .remove(&address)
                 .map(|_| ())
-                .ok_or_else(|| anyhow::anyhow!("route does not exist"))
+                .ok_or_else(|| anyhow::anyhow!("route does not exist"));
+            if removed.is_ok() {
+                self.deleted_routes
+                    .lock()
+                    .unwrap()
+                    .push((address, interface.to_owned()));
+            }
+            removed
         }
     }
 
@@ -564,6 +693,10 @@ mod tests {
                 .unwrap();
         assert_eq!(route.interface, "en0");
         assert_eq!(route.gateway, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(route.gateway_description.as_deref(), Some("192.0.2.1"));
+        let link_route = parse_route_summary("gateway: link#17\ninterface: utun4\n").unwrap();
+        assert_eq!(link_route.gateway, None);
+        assert_eq!(link_route.gateway_description.as_deref(), Some("link#17"));
         assert!(parse_route_summary("gateway: 192.0.2.1\n").is_err());
         assert!(parse_route_summary("interface: -bad\n").is_err());
     }
@@ -611,6 +744,10 @@ mod tests {
         assert_eq!(report.removed, vec![address]);
         assert!(owned_host_routes(&registry).unwrap().is_empty());
         assert_eq!(backend.interface(address), None);
+        assert_eq!(
+            *backend.deleted_routes.lock().unwrap(),
+            vec![(address, "utun4".to_owned())]
+        );
     }
 
     #[tokio::test]
@@ -671,13 +808,37 @@ mod tests {
             .await
             .unwrap();
 
-        backend.insert_with_gateway(address, "utun4", Some("192.0.2.1".parse().unwrap()));
+        backend.insert_with_signature(address, "utun4", None, Some("link#19".to_owned()));
         let report = reconcile_host_routes(&registry, &backend, &[], "utun4")
             .await
             .unwrap();
         assert_eq!(report.ownership_lost, vec![address]);
         assert_eq!(backend.interface(address).as_deref(), Some("utun4"));
         assert!(owned_host_routes(&registry).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn verification_reports_routes_that_no_longer_match_the_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let backend = FakeRoutes::default();
+        let address = "192.0.2.10".parse().unwrap();
+        let desired = [HostRouteIntent {
+            address,
+            domains: vec!["api.company.com".to_owned()],
+        }];
+        reconcile_host_routes(&registry, &backend, &desired, "utun4")
+            .await
+            .unwrap();
+        assert!(verify_owned_host_routes(&registry, &backend).await.unwrap()[0].matches);
+
+        backend.insert(address, "en0");
+        let verification = verify_owned_host_routes(&registry, &backend)
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(!verification.matches);
+        assert_eq!(verification.observed.unwrap().interface, "en0");
     }
 
     #[tokio::test]

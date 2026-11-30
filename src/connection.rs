@@ -19,10 +19,12 @@ use tokio::{
 };
 
 use crate::{
-    config::{create_private_dir, user_home_dir},
+    config::{Config, create_private_dir, user_home_dir},
     network::{self, NetworkInfo},
     openvpn::OpenVpnBinary,
     profile,
+    routing::{MacRouteBackend, RouteReconcileReport, remove_owned_host_routes},
+    sync,
 };
 
 const MANAGEMENT_START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -79,7 +81,7 @@ pub async fn connect(
     binary: &OpenVpnBinary,
     profile_path: &Path,
     runtime_dir: &Path,
-    persist_tun: bool,
+    config: &Config,
 ) -> Result<()> {
     profile::validate_for_managed_connection(profile_path)?;
     let profile_path = profile_path
@@ -134,7 +136,7 @@ pub async fn connect(
         .arg("unix")
         .arg("--management-hold")
         .arg("--route-nopull");
-    if persist_tun {
+    if config.openvpn.persist_tun {
         command.arg("--persist-tun");
     }
     let mut child = match command
@@ -206,8 +208,46 @@ pub async fn connect(
         return Err(error);
     }
 
+    let network_info = state
+        .network
+        .as_ref()
+        .context("VPN network discovery did not produce an active interface")?;
+    let initial_sync = async {
+        network::verify_active(network_info).await?;
+        sync::sync_configured_domains(config, network_info, &paths.directory).await
+    }
+    .await;
+    let next_refresh_after_seconds = match initial_sync {
+        Ok(report) => {
+            println!(
+                "Synchronized {} configured domains; installed {} host routes",
+                report.resolved_domains,
+                report.routes.added.len()
+            );
+            report.next_refresh_after_seconds
+        }
+        Err(error) if config.routing.strict => {
+            if let Err(cleanup_error) =
+                cleanup_owned_routes(&paths, config.routing.restore_on_disconnect).await
+            {
+                eprintln!(
+                    "WARNING: route cleanup failed after strict synchronization failure: {cleanup_error:#}; run `moses recover` before reconnecting"
+                );
+            }
+            terminate_child(&mut child, &paths.socket).await?;
+            remove_runtime_after_exit(&paths, &state).await?;
+            return Err(error).context(
+                "strict initial DNS/route synchronization failed; the OpenVPN tunnel was stopped",
+            );
+        }
+        Err(error) => {
+            eprintln!("Initial domain synchronization failed: {error:#}");
+            config.general.dns_refresh_interval
+        }
+    };
+
     println!(
-        "OpenVPN connected (PID {}, state {}) on {} via {}. No DNS changes or domain routes are applied yet.",
+        "OpenVPN connected (PID {}, state {}) on {} via {}.",
         state.pid,
         connected.name,
         state
@@ -221,7 +261,15 @@ pub async fn connect(
     );
     println!("OpenVPN logs: {}", paths.log.display());
 
-    let exit_status = supervise(child, &paths, &state, manager_lock).await?;
+    let exit_status = supervise(
+        child,
+        &paths,
+        &mut state,
+        manager_lock,
+        config,
+        next_refresh_after_seconds,
+    )
+    .await?;
     if !exit_status.success() {
         bail!(
             "managed OpenVPN exited with status {exit_status}; private logs are at {}",
@@ -264,7 +312,7 @@ pub async fn reconnect(runtime_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub async fn disconnect(runtime_dir: &Path) -> Result<bool> {
+pub async fn disconnect(runtime_dir: &Path, restore_routes: bool) -> Result<bool> {
     let paths = runtime_paths(runtime_dir)?;
     let Some(state) = read_runtime_state(&paths)? else {
         return Ok(false);
@@ -288,6 +336,7 @@ pub async fn disconnect(runtime_dir: &Path) -> Result<bool> {
         }
         if let Some(lock) = try_manager_lock(&paths)? {
             if socket_is_unreachable(&state.socket).await? {
+                cleanup_owned_routes(&paths, restore_routes).await?;
                 remove_runtime_after_exit(&paths, &state).await?;
                 drop(lock);
                 return Ok(true);
@@ -304,11 +353,15 @@ pub async fn disconnect(runtime_dir: &Path) -> Result<bool> {
     }
 }
 
-pub async fn recover(runtime_dir: &Path) -> Result<bool> {
+pub async fn recover(runtime_dir: &Path, restore_routes: bool) -> Result<bool> {
     let paths = runtime_paths(runtime_dir)?;
     let Some(state) = read_runtime_state(&paths)? else {
         if path_exists(&paths.socket)? {
             bail!("OpenVPN management socket exists without Moses runtime state");
+        }
+        if restore_routes && path_exists(&paths.directory.join("routes.toml"))? {
+            let report = cleanup_owned_routes(&paths, true).await?;
+            return Ok(!report.removed.is_empty());
         }
         return Ok(false);
     };
@@ -336,6 +389,7 @@ pub async fn recover(runtime_dir: &Path) -> Result<bool> {
         }
         sleep(LOCK_POLL_INTERVAL).await;
     }
+    cleanup_owned_routes(&paths, restore_routes).await?;
     remove_runtime_after_exit(&paths, &state).await?;
     Ok(true)
 }
@@ -508,6 +562,24 @@ async fn remove_runtime_after_exit(paths: &RuntimePaths, expected: &RuntimeState
     Ok(())
 }
 
+async fn cleanup_owned_routes(
+    paths: &RuntimePaths,
+    restore_routes: bool,
+) -> Result<RouteReconcileReport> {
+    if !restore_routes {
+        return Ok(RouteReconcileReport::default());
+    }
+    let report =
+        remove_owned_host_routes(&paths.directory.join("routes.toml"), &MacRouteBackend).await?;
+    if !report.ownership_lost.is_empty() {
+        eprintln!(
+            "WARNING: {} route(s) changed ownership and were left untouched during cleanup",
+            report.ownership_lost.len()
+        );
+    }
+    Ok(report)
+}
+
 fn remove_socket_file_if_present(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
@@ -576,18 +648,73 @@ async fn wait_for_management(child: &mut Child, socket: &Path) -> Result<Managem
 async fn supervise(
     mut child: Child,
     paths: &RuntimePaths,
-    state: &RuntimeState,
+    state: &mut RuntimeState,
     manager_lock: File,
+    config: &Config,
+    next_refresh_after_seconds: u64,
 ) -> Result<ExitStatus> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let status = tokio::select! {
-        result = child.wait() => result.context("could not wait for OpenVPN"),
-        _ = tokio::signal::ctrl_c() => terminate_child(&mut child, &paths.socket).await,
-        _ = terminate.recv() => terminate_child(&mut child, &paths.socket).await,
-    }?;
+    let refresh_interval = Duration::from_secs(next_refresh_after_seconds.max(1));
+    let mut refresh_timer = Box::pin(sleep(refresh_interval));
+    let status = loop {
+        tokio::select! {
+            result = child.wait() => break result.context("could not wait for OpenVPN")?,
+            _ = tokio::signal::ctrl_c() => break terminate_child(&mut child, &paths.socket).await?,
+            _ = terminate.recv() => break terminate_child(&mut child, &paths.socket).await?,
+            _ = &mut refresh_timer => {
+                let reconciliation = reconcile_active_connection(paths, state, config).await;
+                match reconciliation {
+                    Ok(next_refresh_after_seconds) => {
+                        refresh_timer.as_mut().reset(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(next_refresh_after_seconds.max(1)),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "Domain reconciliation failed: {error:#}. Existing recorded routes were retained where still verified; new or changed DNS addresses may not be routed."
+                        );
+                        refresh_timer.as_mut().reset(
+                            tokio::time::Instant::now()
+                                + Duration::from_secs(config.general.dns_refresh_interval.max(1)),
+                        );
+                    }
+                }
+            }
+        }
+    };
+    cleanup_owned_routes(paths, config.routing.restore_on_disconnect).await?;
     remove_runtime_after_exit(paths, state).await?;
     drop(manager_lock);
     Ok(status)
+}
+
+async fn reconcile_active_connection(
+    paths: &RuntimePaths,
+    state: &mut RuntimeState,
+    config: &Config,
+) -> Result<u64> {
+    let mut management = ManagementClient::connect(&paths.socket).await?;
+    let connected = management
+        .current_state()
+        .await?
+        .context("OpenVPN management interface returned no current state")?;
+    if connected.name != "CONNECTED" {
+        bail!("OpenVPN is currently in {} state", connected.name);
+    }
+    let network = network::discover(
+        connected.local_ipv4,
+        connected.local_ipv6,
+        connected.remote_endpoint,
+    )
+    .await?;
+    network::verify_active(&network).await?;
+    if state.network.as_ref() != Some(&network) {
+        state.network = Some(network.clone());
+        write_runtime_state(paths, state)?;
+    }
+    let report = sync::sync_configured_domains(config, &network, &paths.directory).await?;
+    Ok(report.next_refresh_after_seconds)
 }
 
 async fn terminate_child(child: &mut Child, socket: &Path) -> Result<ExitStatus> {

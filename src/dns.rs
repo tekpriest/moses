@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::DomainPattern;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionPlan {
     QueryExact(String),
@@ -76,6 +79,44 @@ pub async fn resolve_with_system_resolver(domain: &str) -> Result<DomainResoluti
         .unwrap_or_default()
         .as_secs();
     build_resolution(&domain, addresses, resolved_at)
+}
+
+/// Resolve an exact name using the macOS system resolver, scoped to one interface.
+///
+/// A nonzero interface index is passed to DNS-SD so a query cannot fall back to the primary
+/// physical interface. This requires a resolver usable from the requested interface.
+pub async fn resolve_via_interface(domain: &str, interface: &str) -> Result<DomainResolution> {
+    let domain = match plan_resolution(domain)? {
+        ResolutionPlan::QueryExact(domain) => domain,
+        ResolutionPlan::ObserveWildcard(pattern) => {
+            bail!(
+                "cannot resolve wildcard pattern {pattern}; an actual queried hostname is required"
+            )
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let query_name = format!("{domain}.");
+        let interface = interface.to_owned();
+        let (addresses, ttl) =
+            tokio::task::spawn_blocking(move || macos::resolve(&query_name, &interface))
+                .await
+                .context("interface-scoped DNS lookup task failed")??;
+        let resolved_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut resolution = build_resolution(&domain, addresses, resolved_at)?;
+        resolution.dns_ttl_seconds = Some(ttl);
+        Ok(resolution)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = interface;
+        bail!("interface-scoped DNS resolution is supported only on macOS")
+    }
 }
 
 fn build_resolution(
