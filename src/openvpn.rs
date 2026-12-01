@@ -52,6 +52,11 @@ impl OpenVpnBinary {
         let version = parse_openvpn_version(&stdout)
             .or_else(|| parse_openvpn_version(&stderr))
             .context("executable did not identify itself as OpenVPN 2.x")?;
+        if !supports_pull_filters(&version) {
+            bail!(
+                "OpenVPN {version} is too old; Moses requires OpenVPN 2.4 or newer for safe pushed-DNS handling"
+            );
+        }
 
         Ok(Self { path, version })
     }
@@ -88,7 +93,9 @@ fn locate_binary(configured: &Path) -> Result<PathBuf> {
         }
     }
 
-    bail!("OpenVPN 2 was not found; install OpenVPN 2 and set openvpn.binary in the Moses config")
+    bail!(
+        "OpenVPN 2.4 or newer was not found; install it and set openvpn.binary in the Moses config"
+    )
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -127,11 +134,18 @@ fn parse_openvpn_version(output: &str) -> Option<String> {
     None
 }
 
+fn supports_pull_filters(version: &str) -> bool {
+    let mut parts = version
+        .split('.')
+        .filter_map(|part| part.parse::<u32>().ok());
+    matches!((parts.next(), parts.next()), (Some(2), Some(minor)) if minor >= 4)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    use super::{OpenVpnBinary, parse_openvpn_version};
+    use super::{OpenVpnBinary, parse_openvpn_version, supports_pull_filters};
 
     #[test]
     fn parses_only_openvpn_two_versions() {
@@ -141,6 +155,9 @@ mod tests {
         );
         assert_eq!(parse_openvpn_version("OpenVPN 3.0.0"), None);
         assert_eq!(parse_openvpn_version("not OpenVPN 2.6.12"), None);
+        assert!(!supports_pull_filters("2.3.18"));
+        assert!(supports_pull_filters("2.4.0"));
+        assert!(supports_pull_filters("2.7.9"));
     }
 
     #[tokio::test]

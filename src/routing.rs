@@ -3,7 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     net::IpAddr,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -20,6 +20,7 @@ use crate::{
 
 const ROUTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const ROUTE_REGISTRY_VERSION: u32 = 1;
+const ROUTE_JOURNAL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRouteIntent {
@@ -64,6 +65,25 @@ struct RouteRegistry {
     routes: Vec<OwnedHostRoute>,
     #[serde(default)]
     last_successful_sync_unix_seconds: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RouteJournal {
+    version: u32,
+    pending: PendingRouteMutation,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+enum PendingRouteMutation {
+    Add {
+        address: IpAddr,
+        interface: String,
+        domains: Vec<String>,
+    },
+    Delete {
+        route: OwnedHostRoute,
+    },
 }
 
 impl Default for RouteRegistry {
@@ -143,9 +163,20 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
     let desired_by_address = desired_route_map(desired)?;
     let _lock = acquire_route_lock(registry_path)?;
     let mut registry = read_registry(registry_path)?;
-    let mut report = RouteReconcileReport::default();
+    let mut report = recover_pending_route_journal(registry_path, backend, &mut registry).await?;
+    let existing_routes = registry.routes.clone();
 
-    for mut owned in registry.routes.clone() {
+    install_desired_routes(
+        registry_path,
+        backend,
+        &desired_by_address,
+        interface,
+        &mut registry,
+        &mut report,
+    )
+    .await?;
+
+    for mut owned in existing_routes {
         let desired_domains = desired_by_address.get(&owned.address);
         let keep = desired_domains.is_some() && owned.interface == interface;
         match backend.lookup(owned.address).await? {
@@ -170,15 +201,34 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
             Some(current)
                 if current.interface == owned.interface
                     && current.gateway == owned.gateway
+                    && current.gateway_description == owned.gateway_description
+                    && desired_domains.is_some() =>
+            {
+                bail!(
+                    "route for {} is still owned on {}, refusing to move it to {} while the existing route is active",
+                    owned.address,
+                    owned.interface,
+                    interface
+                );
+            }
+            Some(current)
+                if current.interface == owned.interface
+                    && current.gateway == owned.gateway
                     && current.gateway_description == owned.gateway_description =>
             {
-                backend
-                    .delete_host_route(owned.address, &owned.interface)
-                    .await?;
+                let deleted =
+                    delete_owned_route_with_journal(registry_path, backend, &owned).await?;
                 registry
                     .routes
                     .retain(|record| record.address != owned.address);
-                report.removed.push(owned.address);
+                if deleted {
+                    report.removed.push(owned.address);
+                } else {
+                    report.ownership_lost.push(owned.address);
+                }
+                write_registry(registry_path, &registry)?;
+                clear_route_journal(registry_path)?;
+                continue;
             }
             Some(_) => {
                 registry
@@ -196,38 +246,15 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
         write_registry(registry_path, &registry)?;
     }
 
-    for (address, domains) in desired_by_address {
-        if registry.routes.iter().any(|route| route.address == address) {
-            continue;
-        }
-
-        backend
-            .add_host_route(address, interface)
-            .await
-            .with_context(|| {
-                format!(
-                    "could not add host route for {address}; existing routes are never replaced"
-                )
-            })?;
-        match backend.lookup(address).await? {
-            Some(current) if current.interface == interface => {
-                registry.routes.push(OwnedHostRoute {
-                    address,
-                    interface: interface.to_owned(),
-                    gateway: current.gateway,
-                    gateway_description: current.gateway_description,
-                    domains: domains.into_iter().collect(),
-                });
-                write_registry(registry_path, &registry)?;
-                report.added.push(address);
-            }
-            current => {
-                bail!(
-                    "route add for {address} did not verify on {interface} (observed {current:?}); route was not recorded as Moses-owned"
-                );
-            }
-        }
-    }
+    install_desired_routes(
+        registry_path,
+        backend,
+        &desired_by_address,
+        interface,
+        &mut registry,
+        &mut report,
+    )
+    .await?;
 
     registry.last_successful_sync_unix_seconds = Some(
         std::time::SystemTime::now()
@@ -239,13 +266,107 @@ pub async fn reconcile_host_routes<B: RouteBackend>(
     Ok(report)
 }
 
+pub async fn ensure_host_routes<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+    desired: &[HostRouteIntent],
+    interface: &str,
+) -> Result<RouteReconcileReport> {
+    validate_interface_name(interface)?;
+    let desired_by_address = desired_route_map(desired)?;
+    let _lock = acquire_route_lock(registry_path)?;
+    let mut registry = read_registry(registry_path)?;
+    let mut report = recover_pending_route_journal(registry_path, backend, &mut registry).await?;
+
+    for (address, domains) in desired_by_address {
+        if let Some(index) = registry
+            .routes
+            .iter()
+            .position(|route| route.address == address)
+        {
+            let owned = registry.routes[index].clone();
+            match backend.lookup(address).await? {
+                Some(current)
+                    if current.interface == owned.interface
+                        && current.gateway == owned.gateway
+                        && current.gateway_description == owned.gateway_description
+                        && owned.interface == interface =>
+                {
+                    registry.routes[index].domains = domains.into_iter().collect();
+                    report.unchanged.push(address);
+                    write_registry(registry_path, &registry)?;
+                    continue;
+                }
+                Some(current)
+                    if current.interface == owned.interface
+                        && current.gateway == owned.gateway
+                        && current.gateway_description == owned.gateway_description =>
+                {
+                    bail!(
+                        "route for {address} is still owned on {}, refusing to move it to {interface}",
+                        owned.interface
+                    );
+                }
+                Some(_) => {
+                    bail!(
+                        "route for {address} no longer matches Moses ownership; refusing to replace it"
+                    );
+                }
+                None => {
+                    registry.routes.remove(index);
+                    write_registry(registry_path, &registry)?;
+                }
+            }
+        }
+
+        let domains = domains.into_iter().collect::<Vec<_>>();
+        let owned =
+            add_owned_route_with_journal(registry_path, backend, address, interface, domains)
+                .await?;
+        registry.routes.push(owned);
+        write_registry(registry_path, &registry)?;
+        clear_route_journal(registry_path)?;
+        report.added.push(address);
+    }
+    Ok(report)
+}
+
+async fn install_desired_routes<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+    desired_by_address: &BTreeMap<IpAddr, BTreeSet<String>>,
+    interface: &str,
+    registry: &mut RouteRegistry,
+    report: &mut RouteReconcileReport,
+) -> Result<()> {
+    for (address, domains) in desired_by_address {
+        if registry
+            .routes
+            .iter()
+            .any(|route| route.address == *address)
+        {
+            continue;
+        }
+
+        let domains = domains.iter().cloned().collect::<Vec<_>>();
+        let owned =
+            add_owned_route_with_journal(registry_path, backend, *address, interface, domains)
+                .await?;
+        registry.routes.push(owned);
+        write_registry(registry_path, registry)?;
+        clear_route_journal(registry_path)?;
+        report.added.push(*address);
+    }
+    Ok(())
+}
+
 pub async fn remove_owned_host_routes<B: RouteBackend>(
     registry_path: &Path,
     backend: &B,
 ) -> Result<RouteReconcileReport> {
     let _lock = acquire_route_lock(registry_path)?;
     let mut registry = read_registry(registry_path)?;
-    let mut report = RouteReconcileReport::default();
+    let mut report = recover_pending_route_journal(registry_path, backend, &mut registry).await?;
     for owned in registry.routes.clone() {
         match backend.lookup(owned.address).await? {
             Some(current)
@@ -253,13 +374,19 @@ pub async fn remove_owned_host_routes<B: RouteBackend>(
                     && current.gateway == owned.gateway
                     && current.gateway_description == owned.gateway_description =>
             {
-                backend
-                    .delete_host_route(owned.address, &owned.interface)
-                    .await?;
-                report.removed.push(owned.address);
+                let deleted =
+                    delete_owned_route_with_journal(registry_path, backend, &owned).await?;
+                if deleted {
+                    report.removed.push(owned.address);
+                } else {
+                    report.ownership_lost.push(owned.address);
+                }
                 registry
                     .routes
                     .retain(|record| record.address != owned.address);
+                write_registry(registry_path, &registry)?;
+                clear_route_journal(registry_path)?;
+                continue;
             }
             Some(_) => {
                 report.ownership_lost.push(owned.address);
@@ -311,6 +438,377 @@ pub async fn verify_owned_host_routes<B: RouteBackend>(
         });
     }
     Ok(verified)
+}
+
+pub fn route_recovery_needed(registry_path: &Path) -> Result<bool> {
+    for path in [
+        registry_path.to_path_buf(),
+        route_journal_path(registry_path)?,
+    ] {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not inspect route recovery file {}", path.display())
+                });
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub async fn recover_host_route_journal<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+) -> Result<RouteReconcileReport> {
+    let _lock = acquire_route_lock(registry_path)?;
+    let mut registry = read_registry(registry_path)?;
+    recover_pending_route_journal(registry_path, backend, &mut registry).await
+}
+
+async fn recover_pending_route_journal<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+    registry: &mut RouteRegistry,
+) -> Result<RouteReconcileReport> {
+    let Some(journal) = read_route_journal(registry_path)? else {
+        return Ok(RouteReconcileReport::default());
+    };
+    if journal.version != ROUTE_JOURNAL_VERSION {
+        bail!(
+            "unsupported Moses route journal version {}",
+            journal.version
+        );
+    }
+    validate_pending_route_mutation(&journal.pending)?;
+
+    let mut report = RouteReconcileReport::default();
+    let mut registry_changed = false;
+    match journal.pending {
+        PendingRouteMutation::Add {
+            address,
+            interface,
+            domains,
+        } => match backend.lookup(address).await? {
+            None => {}
+            Some(current) if current.interface == interface => {
+                let recovered = OwnedHostRoute {
+                    address,
+                    interface,
+                    gateway: current.gateway,
+                    gateway_description: current.gateway_description.clone(),
+                    domains,
+                };
+                match registry
+                    .routes
+                    .iter_mut()
+                    .find(|route| route.address == address)
+                {
+                    Some(existing) if route_signature_matches(existing, &current) => {
+                        if existing.domains != recovered.domains {
+                            existing.domains = recovered.domains;
+                            registry_changed = true;
+                        }
+                    }
+                    Some(_) => bail!(
+                        "pending route add for {address} conflicts with its existing ownership record; journal retained"
+                    ),
+                    None => {
+                        registry.routes.push(recovered);
+                        registry_changed = true;
+                        report.added.push(address);
+                    }
+                }
+            }
+            Some(_) => report.ownership_lost.push(address),
+        },
+        PendingRouteMutation::Delete { route } => {
+            if let Some(existing) = registry
+                .routes
+                .iter()
+                .find(|existing| existing.address == route.address)
+                && existing != &route
+            {
+                bail!(
+                    "pending route delete for {} conflicts with its ownership record; journal retained",
+                    route.address
+                );
+            }
+            match backend.lookup(route.address).await? {
+                None => {
+                    report.removed.push(route.address);
+                    registry_changed = registry
+                        .routes
+                        .iter()
+                        .any(|entry| entry.address == route.address);
+                    registry
+                        .routes
+                        .retain(|entry| entry.address != route.address);
+                }
+                Some(current) if route_signature_matches(&route, &current) => {
+                    backend
+                        .delete_host_route(route.address, &route.interface)
+                        .await
+                        .with_context(|| {
+                            format!("could not resume deletion of route {}", route.address)
+                        })?;
+                    match backend.lookup(route.address).await? {
+                        None => {
+                            report.removed.push(route.address);
+                            registry
+                                .routes
+                                .retain(|entry| entry.address != route.address);
+                            registry_changed = true;
+                        }
+                        Some(current) if route_signature_matches(&route, &current) => {
+                            bail!(
+                                "route delete for {} did not take effect; journal retained",
+                                route.address
+                            );
+                        }
+                        Some(_) => {
+                            report.ownership_lost.push(route.address);
+                            registry
+                                .routes
+                                .retain(|entry| entry.address != route.address);
+                            registry_changed = true;
+                        }
+                    }
+                }
+                Some(_) => {
+                    report.ownership_lost.push(route.address);
+                    registry
+                        .routes
+                        .retain(|entry| entry.address != route.address);
+                    registry_changed = true;
+                }
+            }
+        }
+    }
+    if registry_changed {
+        write_registry(registry_path, registry)?;
+    }
+    clear_route_journal(registry_path)?;
+    Ok(report)
+}
+
+async fn add_owned_route_with_journal<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+    address: IpAddr,
+    interface: &str,
+    domains: Vec<String>,
+) -> Result<OwnedHostRoute> {
+    if backend.lookup(address).await?.is_some() {
+        bail!("route for {address} appeared before Moses could add it; refusing to replace it");
+    }
+    write_route_journal(
+        registry_path,
+        &PendingRouteMutation::Add {
+            address,
+            interface: interface.to_owned(),
+            domains: domains.clone(),
+        },
+    )?;
+    backend
+        .add_host_route(address, interface)
+        .await
+        .with_context(|| {
+            format!("could not add host route for {address}; existing routes are never replaced")
+        })?;
+    match backend.lookup(address).await? {
+        Some(current) if current.interface == interface => Ok(OwnedHostRoute {
+            address,
+            interface: interface.to_owned(),
+            gateway: current.gateway,
+            gateway_description: current.gateway_description,
+            domains,
+        }),
+        current => bail!(
+            "route add for {address} did not verify on {interface} (observed {current:?}); route journal retained for recovery"
+        ),
+    }
+}
+
+async fn delete_owned_route_with_journal<B: RouteBackend>(
+    registry_path: &Path,
+    backend: &B,
+    route: &OwnedHostRoute,
+) -> Result<bool> {
+    let Some(current) = backend.lookup(route.address).await? else {
+        return Ok(true);
+    };
+    if !route_signature_matches(route, &current) {
+        return Ok(false);
+    }
+    write_route_journal(
+        registry_path,
+        &PendingRouteMutation::Delete {
+            route: route.clone(),
+        },
+    )?;
+    backend
+        .delete_host_route(route.address, &route.interface)
+        .await
+        .with_context(|| format!("could not remove owned host route {}", route.address))?;
+    match backend.lookup(route.address).await? {
+        None => Ok(true),
+        Some(current) if route_signature_matches(route, &current) => {
+            bail!(
+                "route delete for {} did not take effect; journal retained",
+                route.address
+            )
+        }
+        Some(_) => Ok(false),
+    }
+}
+
+fn route_signature_matches(route: &OwnedHostRoute, current: &RouteSummary) -> bool {
+    current.interface == route.interface
+        && current.gateway == route.gateway
+        && current.gateway_description == route.gateway_description
+}
+
+fn validate_pending_route_mutation(mutation: &PendingRouteMutation) -> Result<()> {
+    match mutation {
+        PendingRouteMutation::Add {
+            interface, domains, ..
+        } => {
+            validate_interface_name(interface)?;
+            if domains.is_empty() {
+                bail!("Moses route journal add has no domain owners");
+            }
+            let mut unique = BTreeSet::new();
+            for domain in domains {
+                match plan_resolution(domain)? {
+                    ResolutionPlan::QueryExact(parsed) if parsed == *domain => {}
+                    _ => bail!("Moses route journal contains invalid owner {domain:?}"),
+                }
+                if !unique.insert(domain) {
+                    bail!("Moses route journal contains duplicate owner {domain:?}");
+                }
+            }
+        }
+        PendingRouteMutation::Delete { route } => validate_owned_route(route)?,
+    }
+    Ok(())
+}
+
+fn validate_owned_route(route: &OwnedHostRoute) -> Result<()> {
+    validate_interface_name(&route.interface)?;
+    if route.domains.is_empty() {
+        bail!("Moses route journal delete has no domain owners");
+    }
+    for domain in &route.domains {
+        if !matches!(plan_resolution(domain)?, ResolutionPlan::QueryExact(_)) {
+            bail!("Moses route journal contains invalid owner {domain:?}");
+        }
+    }
+    Ok(())
+}
+
+fn route_journal_path(registry_path: &Path) -> Result<PathBuf> {
+    let file_name = registry_path
+        .file_name()
+        .context("Moses route registry path has no file name")?;
+    let parent = registry_path
+        .parent()
+        .context("Moses route registry path has no parent directory")?;
+    Ok(parent.join(format!("{}.journal", file_name.to_string_lossy())))
+}
+
+fn read_route_journal(registry_path: &Path) -> Result<Option<RouteJournal>> {
+    let path = route_journal_path(registry_path)?;
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("could not inspect Moses route journal"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("Moses route journal is not a regular file");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            bail!("Moses route journal permissions are broader than 0600");
+        }
+    }
+    let contents = fs::read_to_string(&path).context("could not read Moses route journal")?;
+    toml::from_str(&contents)
+        .map(Some)
+        .context("Moses route journal has invalid TOML")
+}
+
+fn write_route_journal(registry_path: &Path, pending: &PendingRouteMutation) -> Result<()> {
+    validate_pending_route_mutation(pending)?;
+    let path = route_journal_path(registry_path)?;
+    let parent = path
+        .parent()
+        .context("Moses route journal path has no parent directory")?;
+    create_private_dir(parent)?;
+    if let Ok(metadata) = fs::symlink_metadata(&path)
+        && (metadata.file_type().is_symlink() || !metadata.is_file())
+    {
+        bail!("Moses route journal is not a regular file");
+    }
+    let temporary = parent.join(format!(
+        ".route-journal-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let journal = RouteJournal {
+        version: ROUTE_JOURNAL_VERSION,
+        pending: match pending {
+            PendingRouteMutation::Add {
+                address,
+                interface,
+                domains,
+            } => PendingRouteMutation::Add {
+                address: *address,
+                interface: interface.clone(),
+                domains: domains.clone(),
+            },
+            PendingRouteMutation::Delete { route } => PendingRouteMutation::Delete {
+                route: route.clone(),
+            },
+        },
+    };
+    let contents = toml::to_string(&journal).context("could not serialize Moses route journal")?;
+    let result = (|| -> Result<()> {
+        let mut file = private_file(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, &path).context("could not atomically update Moses route journal")?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn clear_route_journal(registry_path: &Path) -> Result<()> {
+    let path = route_journal_path(registry_path)?;
+    match fs::remove_file(&path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                File::open(parent)?.sync_all()?;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("could not remove Moses route journal {}", path.display())
+            });
+        }
+    }
+    Ok(())
 }
 
 fn desired_route_map(desired: &[HostRouteIntent]) -> Result<BTreeMap<IpAddr, BTreeSet<String>>> {
@@ -568,8 +1066,10 @@ mod tests {
     use crate::dns::DomainResolution;
 
     use super::{
-        HostRouteIntent, RouteBackend, owned_host_routes, parse_route_summary, plan_host_routes,
-        reconcile_host_routes, verify_owned_host_routes,
+        HostRouteIntent, PendingRouteMutation, RouteBackend, owned_host_routes,
+        parse_route_summary, plan_host_routes, reconcile_host_routes, recover_host_route_journal,
+        remove_owned_host_routes, route_journal_path, verify_owned_host_routes,
+        write_route_journal,
     };
 
     type FakeRouteMap = BTreeMap<IpAddr, (String, Option<IpAddr>, Option<String>)>;
@@ -578,6 +1078,8 @@ mod tests {
     struct FakeRoutes {
         routes: Mutex<FakeRouteMap>,
         deleted_routes: Mutex<Vec<(IpAddr, String)>>,
+        fail_after_add: Mutex<bool>,
+        fail_after_delete: Mutex<bool>,
     }
 
     impl FakeRoutes {
@@ -629,6 +1131,9 @@ mod tests {
                 bail!("route already exists");
             }
             routes.insert(address, (interface.to_owned(), None, None));
+            if std::mem::take(&mut *self.fail_after_add.lock().unwrap()) {
+                bail!("simulated interruption after route add");
+            }
             Ok(())
         }
 
@@ -645,6 +1150,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((address, interface.to_owned()));
+                if std::mem::take(&mut *self.fail_after_delete.lock().unwrap()) {
+                    bail!("simulated interruption after route delete");
+                }
             }
             removed
         }
@@ -772,6 +1280,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_replacement_keeps_the_previous_owned_route() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let backend = FakeRoutes::default();
+        let previous = "192.0.2.10".parse().unwrap();
+        let replacement = "192.0.2.11".parse().unwrap();
+
+        reconcile_host_routes(
+            &registry,
+            &backend,
+            &[HostRouteIntent {
+                address: previous,
+                domains: vec!["api.company.com".to_owned()],
+            }],
+            "utun4",
+        )
+        .await
+        .unwrap();
+        backend.insert(replacement, "en0");
+
+        assert!(
+            reconcile_host_routes(
+                &registry,
+                &backend,
+                &[HostRouteIntent {
+                    address: replacement,
+                    domains: vec!["api.company.com".to_owned()],
+                }],
+                "utun4",
+            )
+            .await
+            .is_err()
+        );
+
+        assert_eq!(backend.interface(previous).as_deref(), Some("utun4"));
+        assert_eq!(backend.interface(replacement).as_deref(), Some("en0"));
+        assert_eq!(owned_host_routes(&registry).unwrap()[0].address, previous);
+    }
+
+    #[tokio::test]
+    async fn active_owned_route_is_not_moved_between_vpn_interfaces() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let backend = FakeRoutes::default();
+        let address = "192.0.2.10".parse().unwrap();
+        let desired = [HostRouteIntent {
+            address,
+            domains: vec!["api.company.com".to_owned()],
+        }];
+
+        reconcile_host_routes(&registry, &backend, &desired, "utun4")
+            .await
+            .unwrap();
+        assert!(
+            reconcile_host_routes(&registry, &backend, &desired, "utun5")
+                .await
+                .is_err()
+        );
+
+        assert_eq!(backend.interface(address).as_deref(), Some("utun4"));
+        assert_eq!(owned_host_routes(&registry).unwrap()[0].interface, "utun4");
+        assert!(backend.deleted_routes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn route_replaced_on_another_interface_is_never_deleted() {
         let directory = tempfile::tempdir().unwrap();
         let registry = directory.path().join("routes.toml");
@@ -814,6 +1387,102 @@ mod tests {
             .unwrap();
         assert_eq!(report.ownership_lost, vec![address]);
         assert_eq!(backend.interface(address).as_deref(), Some("utun4"));
+        assert!(owned_host_routes(&registry).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovery_adopts_a_route_added_before_registry_commit_and_is_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let journal = route_journal_path(&registry).unwrap();
+        let backend = FakeRoutes::default();
+        let address = "192.0.2.10".parse().unwrap();
+        let desired = [HostRouteIntent {
+            address,
+            domains: vec!["api.company.com".to_owned()],
+        }];
+        *backend.fail_after_add.lock().unwrap() = true;
+
+        assert!(
+            reconcile_host_routes(&registry, &backend, &desired, "utun4")
+                .await
+                .is_err()
+        );
+        assert_eq!(backend.interface(address).as_deref(), Some("utun4"));
+        assert!(owned_host_routes(&registry).unwrap().is_empty());
+        assert!(journal.exists());
+
+        let report = recover_host_route_journal(&registry, &backend)
+            .await
+            .unwrap();
+        assert_eq!(report.added, vec![address]);
+        assert_eq!(owned_host_routes(&registry).unwrap()[0].address, address);
+        assert!(!journal.exists());
+        assert_eq!(
+            recover_host_route_journal(&registry, &backend)
+                .await
+                .unwrap(),
+            Default::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_finishes_a_route_delete_interrupted_before_registry_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let journal = route_journal_path(&registry).unwrap();
+        let backend = FakeRoutes::default();
+        let address = "192.0.2.10".parse().unwrap();
+        let desired = [HostRouteIntent {
+            address,
+            domains: vec!["api.company.com".to_owned()],
+        }];
+        reconcile_host_routes(&registry, &backend, &desired, "utun4")
+            .await
+            .unwrap();
+        *backend.fail_after_delete.lock().unwrap() = true;
+
+        assert!(remove_owned_host_routes(&registry, &backend).await.is_err());
+        assert_eq!(backend.interface(address), None);
+        assert_eq!(owned_host_routes(&registry).unwrap().len(), 1);
+        assert!(journal.exists());
+
+        let report = recover_host_route_journal(&registry, &backend)
+            .await
+            .unwrap();
+        assert_eq!(report.removed, vec![address]);
+        assert!(owned_host_routes(&registry).unwrap().is_empty());
+        assert!(!journal.exists());
+        assert_eq!(
+            recover_host_route_journal(&registry, &backend)
+                .await
+                .unwrap(),
+            Default::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_recovery_does_not_delete_a_route_whose_signature_changed() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = directory.path().join("routes.toml");
+        let backend = FakeRoutes::default();
+        let address = "192.0.2.10".parse().unwrap();
+        let desired = [HostRouteIntent {
+            address,
+            domains: vec!["api.company.com".to_owned()],
+        }];
+        reconcile_host_routes(&registry, &backend, &desired, "utun4")
+            .await
+            .unwrap();
+        let owned = owned_host_routes(&registry).unwrap().remove(0);
+        write_route_journal(&registry, &PendingRouteMutation::Delete { route: owned }).unwrap();
+        backend.insert(address, "en0");
+
+        let report = recover_host_route_journal(&registry, &backend)
+            .await
+            .unwrap();
+        assert_eq!(report.ownership_lost, vec![address]);
+        assert_eq!(backend.interface(address).as_deref(), Some("en0"));
         assert!(owned_host_routes(&registry).unwrap().is_empty());
     }
 
