@@ -20,10 +20,17 @@ use tokio::{
 
 use crate::{
     config::{Config, create_private_dir, user_home_dir},
+    dns::{
+        pushed,
+        scoped::{self, ScopedResolverState},
+    },
     network::{self, NetworkInfo},
     openvpn::OpenVpnBinary,
     profile,
-    routing::{MacRouteBackend, RouteReconcileReport, remove_owned_host_routes},
+    routing::{
+        MacRouteBackend, RouteReconcileReport, recover_host_route_journal,
+        remove_owned_host_routes, route_recovery_needed,
+    },
     sync,
 };
 
@@ -39,6 +46,8 @@ pub struct ConnectionStatus {
     pub profile: PathBuf,
     pub state: String,
     pub network: Option<NetworkInfo>,
+    pub dns: Option<ScopedResolverState>,
+    pub pushed_dns: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +57,10 @@ struct RuntimeState {
     socket: PathBuf,
     #[serde(default)]
     network: Option<NetworkInfo>,
+    #[serde(default)]
+    dns: Option<ScopedResolverState>,
+    #[serde(default)]
+    pushed_dns: bool,
 }
 
 struct RuntimePaths {
@@ -56,6 +69,7 @@ struct RuntimePaths {
     state: PathBuf,
     lock: PathBuf,
     log: PathBuf,
+    pushed_dns: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,11 +118,31 @@ pub async fn connect(
         );
     }
 
+    let capture_pushed_dns = config.dns.preserve_vpn_dns
+        && config.dns.vpn_servers.is_empty()
+        && !config.domains.include.is_empty();
+    let pushed_dns_path = paths.directory.canonicalize()?.join("pushed-dns.toml");
+    if capture_pushed_dns && path_exists(&paths.pushed_dns)? {
+        bail!(
+            "stale pushed DNS capture exists at {}; run `moses recover` before connecting",
+            paths.pushed_dns.display()
+        );
+    }
+    let openvpn_up_command = if capture_pushed_dns {
+        Some(pushed::openvpn_command(&std::env::current_exe().context(
+            "could not locate the Moses executable for OpenVPN's up hook",
+        )?)?)
+    } else {
+        None
+    };
+
     let mut state = RuntimeState {
         pid: 0,
         profile: profile_path.clone(),
         socket: paths.socket.clone(),
         network: None,
+        dns: None,
+        pushed_dns: false,
     };
     reserve_runtime_state(&paths, &state)?;
 
@@ -135,7 +169,24 @@ pub async fn connect(
         .arg(&paths.socket)
         .arg("unix")
         .arg("--management-hold")
-        .arg("--route-nopull");
+        .arg("--pull-filter")
+        .arg("ignore")
+        .arg("route")
+        .arg("--pull-filter")
+        .arg("ignore")
+        .arg("redirect-gateway")
+        .arg("--pull-filter")
+        .arg("ignore")
+        .arg("redirect-private");
+    if let Some(up_command) = &openvpn_up_command {
+        command
+            .arg("--script-security")
+            .arg("2")
+            .arg("--up")
+            .arg(up_command)
+            .env(pushed::OPENVPN_UP_HOOK_ENV, pushed::OPENVPN_UP_HOOK_VALUE)
+            .env(pushed::PUSHED_DNS_CAPTURE_ENV, &pushed_dns_path);
+    }
     if config.openvpn.persist_tun {
         command.arg("--persist-tun");
     }
@@ -202,6 +253,39 @@ pub async fn connect(
                 .context("could not safely discover the active VPN and physical interfaces");
         }
     };
+    let (vpn_dns_servers, pushed_dns) = if !config.dns.vpn_servers.is_empty() {
+        (config.dns.vpn_servers.clone(), false)
+    } else if capture_pushed_dns {
+        match pushed::read_capture(&paths.pushed_dns).and_then(|nameservers| {
+            pushed::remove_capture_if_present(&paths.pushed_dns)?;
+            Ok(nameservers)
+        }) {
+            Ok(nameservers) => {
+                let was_pushed = !nameservers.is_empty();
+                (nameservers, was_pushed)
+            }
+            Err(error) => {
+                terminate_child(&mut child, &paths.socket).await?;
+                remove_runtime_after_exit(&paths, &state).await?;
+                return Err(error).context("could not safely capture OpenVPN-pushed DNS servers");
+            }
+        }
+    } else {
+        (Vec::new(), false)
+    };
+    state.pushed_dns = pushed_dns;
+    state.dns = match scoped::prepare(
+        &config.domains.include,
+        &vpn_dns_servers,
+        scoped::system_resolver_dir(),
+    ) {
+        Ok(dns) => dns,
+        Err(error) => {
+            terminate_child(&mut child, &paths.socket).await?;
+            remove_runtime_after_exit(&paths, &state).await?;
+            return Err(error).context("could not safely prepare scoped VPN DNS settings");
+        }
+    };
     if let Err(error) = write_runtime_state(&paths, &state) {
         terminate_child(&mut child, &paths.socket).await?;
         remove_runtime_after_exit(&paths, &state).await?;
@@ -214,7 +298,26 @@ pub async fn connect(
         .context("VPN network discovery did not produce an active interface")?;
     let initial_sync = async {
         network::verify_active(network_info).await?;
-        sync::sync_configured_domains(config, network_info, &paths.directory).await
+        if state.dns.is_some() {
+            if let Some(dns_state) = &state.dns {
+                sync::prepare_vpn_dns_routes_for_servers(
+                    config,
+                    network_info,
+                    &paths.directory,
+                    dns_state.nameservers(),
+                    &MacRouteBackend,
+                )
+                .await?;
+                scoped::apply(dns_state, scoped::system_resolver_dir())?;
+            }
+        }
+        sync::sync_configured_domains_for_servers(
+            config,
+            network_info,
+            &paths.directory,
+            &vpn_dns_servers,
+        )
+        .await
     }
     .await;
     let next_refresh_after_seconds = match initial_sync {
@@ -226,7 +329,13 @@ pub async fn connect(
             );
             report.next_refresh_after_seconds
         }
-        Err(error) if config.routing.strict => {
+        Err(error) if config.routing.strict || state.dns.is_some() => {
+            let dns_cleanup = cleanup_owned_dns(&state);
+            if let Err(cleanup_error) = &dns_cleanup {
+                eprintln!(
+                    "WARNING: DNS cleanup failed after initial synchronization failure: {cleanup_error:#}; runtime state is retained for `moses recover`"
+                );
+            }
             if let Err(cleanup_error) =
                 cleanup_owned_routes(&paths, config.routing.restore_on_disconnect).await
             {
@@ -235,9 +344,11 @@ pub async fn connect(
                 );
             }
             terminate_child(&mut child, &paths.socket).await?;
-            remove_runtime_after_exit(&paths, &state).await?;
+            if dns_cleanup.is_ok() {
+                remove_runtime_after_exit(&paths, &state).await?;
+            }
             return Err(error).context(
-                "strict initial DNS/route synchronization failed; the OpenVPN tunnel was stopped",
+                "initial DNS/route synchronization failed; the OpenVPN tunnel was stopped",
             );
         }
         Err(error) => {
@@ -300,6 +411,8 @@ pub async fn status(runtime_dir: &Path) -> Result<Option<ConnectionStatus>> {
         profile: state.profile,
         state: current.name,
         network: state.network,
+        dns: state.dns,
+        pushed_dns: state.pushed_dns,
     }))
 }
 
@@ -336,6 +449,7 @@ pub async fn disconnect(runtime_dir: &Path, restore_routes: bool) -> Result<bool
         }
         if let Some(lock) = try_manager_lock(&paths)? {
             if socket_is_unreachable(&state.socket).await? {
+                cleanup_owned_dns(&state)?;
                 cleanup_owned_routes(&paths, restore_routes).await?;
                 remove_runtime_after_exit(&paths, &state).await?;
                 drop(lock);
@@ -359,11 +473,19 @@ pub async fn recover(runtime_dir: &Path, restore_routes: bool) -> Result<bool> {
         if path_exists(&paths.socket)? {
             bail!("OpenVPN management socket exists without Moses runtime state");
         }
-        if restore_routes && path_exists(&paths.directory.join("routes.toml"))? {
-            let report = cleanup_owned_routes(&paths, true).await?;
-            return Ok(!report.removed.is_empty());
+        let mut recovered = false;
+        if path_exists(&paths.pushed_dns)? {
+            let _recovery_lock = try_manager_lock(&paths)?
+                .context("a Moses supervisor is still active; do not recover its DNS capture");
+            pushed::remove_capture_if_present(&paths.pushed_dns)?;
+            recovered = true;
         }
-        return Ok(false);
+        let routes_path = paths.directory.join("routes.toml");
+        if route_recovery_needed(&routes_path)? {
+            cleanup_owned_routes(&paths, restore_routes).await?;
+            return Ok(true);
+        }
+        return Ok(recovered);
     };
     let _recovery_lock = try_manager_lock(&paths)?
         .context("a Moses supervisor is still active; use `moses disconnect` instead")?;
@@ -389,6 +511,7 @@ pub async fn recover(runtime_dir: &Path, restore_routes: bool) -> Result<bool> {
         }
         sleep(LOCK_POLL_INTERVAL).await;
     }
+    cleanup_owned_dns(&state)?;
     cleanup_owned_routes(&paths, restore_routes).await?;
     remove_runtime_after_exit(&paths, &state).await?;
     Ok(true)
@@ -406,6 +529,7 @@ fn runtime_paths(directory: &Path) -> Result<RuntimePaths> {
         state: directory.join("active.toml"),
         lock: directory.join("manager.lock"),
         log: directory.join("openvpn.log"),
+        pushed_dns: directory.join("pushed-dns.toml"),
     };
     #[cfg(unix)]
     {
@@ -557,6 +681,7 @@ fn remove_runtime_state(paths: &RuntimePaths, expected: &RuntimeState) -> Result
 async fn remove_runtime_after_exit(paths: &RuntimePaths, expected: &RuntimeState) -> Result<()> {
     if socket_is_unreachable(&expected.socket).await? {
         remove_socket_file_if_present(&expected.socket)?;
+        pushed::remove_capture_if_present(&paths.pushed_dns)?;
         remove_runtime_state(paths, expected)?;
     }
     Ok(())
@@ -566,11 +691,15 @@ async fn cleanup_owned_routes(
     paths: &RuntimePaths,
     restore_routes: bool,
 ) -> Result<RouteReconcileReport> {
-    if !restore_routes {
-        return Ok(RouteReconcileReport::default());
+    let registry_path = paths.directory.join("routes.toml");
+    let mut report = recover_host_route_journal(&registry_path, &MacRouteBackend).await?;
+    if restore_routes {
+        let cleanup = remove_owned_host_routes(&registry_path, &MacRouteBackend).await?;
+        report.added.extend(cleanup.added);
+        report.removed.extend(cleanup.removed);
+        report.unchanged.extend(cleanup.unchanged);
+        report.ownership_lost.extend(cleanup.ownership_lost);
     }
-    let report =
-        remove_owned_host_routes(&paths.directory.join("routes.toml"), &MacRouteBackend).await?;
     if !report.ownership_lost.is_empty() {
         eprintln!(
             "WARNING: {} route(s) changed ownership and were left untouched during cleanup",
@@ -578,6 +707,21 @@ async fn cleanup_owned_routes(
         );
     }
     Ok(report)
+}
+
+fn cleanup_owned_dns(state: &RuntimeState) -> Result<()> {
+    let Some(dns_state) = &state.dns else {
+        return Ok(());
+    };
+    let report = scoped::restore(dns_state, scoped::system_resolver_dir())?;
+    if !report.ownership_lost.is_empty() {
+        eprintln!(
+            "WARNING: {} DNS resolver setting(s) changed ownership and were left untouched: {}",
+            report.ownership_lost.len(),
+            report.ownership_lost.join(", ")
+        );
+    }
+    Ok(())
 }
 
 fn remove_socket_file_if_present(path: &Path) -> Result<()> {
@@ -683,6 +827,7 @@ async fn supervise(
             }
         }
     };
+    cleanup_owned_dns(state)?;
     cleanup_owned_routes(paths, config.routing.restore_on_disconnect).await?;
     remove_runtime_after_exit(paths, state).await?;
     drop(manager_lock);
@@ -713,7 +858,18 @@ async fn reconcile_active_connection(
         state.network = Some(network.clone());
         write_runtime_state(paths, state)?;
     }
-    let report = sync::sync_configured_domains(config, &network, &paths.directory).await?;
+    let dns_nameservers = state
+        .dns
+        .as_ref()
+        .map(ScopedResolverState::nameservers)
+        .unwrap_or_default();
+    let report = sync::sync_configured_domains_for_servers(
+        config,
+        &network,
+        &paths.directory,
+        dns_nameservers,
+    )
+    .await?;
     Ok(report.next_refresh_after_seconds)
 }
 

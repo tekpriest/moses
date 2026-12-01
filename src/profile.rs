@@ -426,7 +426,10 @@ fn managed_connection_forbidden_directive(name: &str) -> bool {
             | "route-ipv6-gateway"
             | "redirect-gateway"
             | "redirect-private"
+            | "route-nopull"
+            | "pull-filter"
             | "up"
+            | "up-restart"
             | "down"
             | "route-up"
             | "route-pre-down"
@@ -447,6 +450,9 @@ fn managed_connection_forbidden_directive(name: &str) -> bool {
             | "management-query-passwords"
             | "management-query-remote"
             | "management-query-proxy"
+            | "script-security"
+            | "setenv"
+            | "setenv-safe"
             | "daemon"
             | "writepid"
             | "log"
@@ -697,6 +703,20 @@ mod tests {
 
         fs::write(&profile, "client\nup \"./configure-network.sh\"\n").unwrap();
         assert!(validate_for_managed_connection(&profile).is_err());
+
+        for unsafe_policy in [
+            "route-nopull",
+            "pull-filter ignore route",
+            "script-security 2",
+            "setenv MOSES_INTERNAL_OPENVPN_UP_HOOK attacker-controlled",
+            "up-restart",
+        ] {
+            fs::write(&profile, format!("client\n{unsafe_policy}\n")).unwrap();
+            assert!(
+                validate_for_managed_connection(&profile).is_err(),
+                "{unsafe_policy}"
+            );
+        }
     }
 
     #[test]

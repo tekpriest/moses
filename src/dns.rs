@@ -11,6 +11,8 @@ use crate::domain::DomainPattern;
 
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod pushed;
+pub mod scoped;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolutionPlan {

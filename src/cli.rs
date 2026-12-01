@@ -6,7 +6,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::{
     config::{Config, default_config_path, expand_home},
-    connection, network,
+    connection,
+    dns::{ResolutionPlan, plan_resolution, scoped::ScopedResolverState},
+    network,
     openvpn::OpenVpnBinary,
     profile,
     routing::{MacRouteBackend, route_registry_status, verify_owned_host_routes},
@@ -140,6 +142,8 @@ pub async fn run() -> Result<()> {
         Command::Status => {
             match connection::status(&runtime_dir).await? {
                 Some(status) => {
+                    let dns_configuration_matches =
+                        scoped_dns_matches_config(status.dns.as_ref(), status.pushed_dns, &config)?;
                     println!("OpenVPN process: running (PID {})", status.pid);
                     println!("Connection state: {}", status.state);
                     println!("Profile: {}", status.profile.display());
@@ -184,6 +188,32 @@ pub async fn run() -> Result<()> {
                         );
                     } else {
                         println!("Network discovery: unavailable in runtime state");
+                    }
+                    if let Some(dns) = status.dns {
+                        println!(
+                            "Scoped VPN DNS: {} ({})",
+                            dns.nameservers()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            if status.pushed_dns {
+                                "captured from OpenVPN"
+                            } else {
+                                "explicitly configured"
+                            }
+                        );
+                        println!(
+                            "DNS resolver scopes: {}",
+                            dns.domains().collect::<Vec<_>>().join(", ")
+                        );
+                    } else {
+                        println!("Scoped VPN DNS: not managed by Moses");
+                    }
+                    if !dns_configuration_matches {
+                        println!(
+                            "DNS configuration drift: disconnect and connect again to apply the configured scopes"
+                        );
                     }
                 }
                 None => println!("OpenVPN process: not managed by Moses"),
@@ -290,20 +320,36 @@ pub async fn run() -> Result<()> {
             let status = connection::status(&runtime_dir)
                 .await?
                 .context("no managed OpenVPN connection is active; run `moses connect` first")?;
+            if !scoped_dns_matches_config(status.dns.as_ref(), status.pushed_dns, &config)? {
+                bail!(
+                    "configured VPN DNS servers or domains differ from the active DNS scopes; disconnect and run `moses connect` to apply them before syncing"
+                );
+            }
             if status.state != "CONNECTED" {
                 bail!("OpenVPN is not in CONNECTED state; refusing domain-route synchronization");
             }
             let network_info = status
                 .network
                 .context("managed connection has no verified network snapshot")?;
+            let dns_nameservers = status
+                .dns
+                .as_ref()
+                .map(ScopedResolverState::nameservers)
+                .unwrap_or_default()
+                .to_vec();
             network::verify_active(&network_info).await?;
             if !config.dns.prevent_dns_leaks {
                 eprintln!(
                     "WARNING: DNS leak prevention is disabled; the system resolver may send configured-domain lookups outside the VPN."
                 );
             }
-            let report =
-                sync::sync_configured_domains(&config, &network_info, &runtime_dir).await?;
+            let report = sync::sync_configured_domains_for_servers(
+                &config,
+                &network_info,
+                &runtime_dir,
+                &dns_nameservers,
+            )
+            .await?;
             println!("Resolved {} configured domains", report.resolved_domains);
             println!("Added {} host routes", report.routes.added.len());
             println!(
@@ -320,6 +366,36 @@ pub async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn scoped_dns_matches_config(
+    active: Option<&ScopedResolverState>,
+    active_is_pushed: bool,
+    config: &Config,
+) -> Result<bool> {
+    if config.domains.include.is_empty() {
+        return Ok(active.is_none() && !active_is_pushed);
+    }
+
+    let mut configured_domains = Vec::with_capacity(config.domains.include.len());
+    for domain in &config.domains.include {
+        match plan_resolution(domain)? {
+            ResolutionPlan::QueryExact(domain) => configured_domains.push(domain),
+            ResolutionPlan::ObserveWildcard(_) => return Ok(false),
+        }
+    }
+    configured_domains.sort();
+    let Some(active) = active else {
+        return Ok(config.dns.vpn_servers.is_empty() && !active_is_pushed);
+    };
+    let mut active_domains = active.domains().map(str::to_owned).collect::<Vec<_>>();
+    active_domains.sort();
+    let nameservers_match = if config.dns.vpn_servers.is_empty() {
+        config.dns.preserve_vpn_dns && active_is_pushed
+    } else {
+        !active_is_pushed && active.nameservers() == config.dns.vpn_servers.as_slice()
+    };
+    Ok(active_domains == configured_domains && nameservers_match)
 }
 
 async fn require_admin_privileges() -> Result<()> {
@@ -395,12 +471,58 @@ fn init_logging(level: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_effective_uid;
+    use std::net::IpAddr;
+
+    use crate::{config::Config, dns::scoped};
+
+    use super::{parse_effective_uid, scoped_dns_matches_config};
 
     #[test]
     fn parses_effective_uid_output() {
         assert_eq!(parse_effective_uid(b"0\n").unwrap(), 0);
         assert_eq!(parse_effective_uid(b"501\n").unwrap(), 501);
         assert!(parse_effective_uid(b"not a uid\n").is_err());
+    }
+
+    #[test]
+    fn detects_scoped_dns_configuration_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("api.company.com").unwrap();
+        config.dns.vpn_servers = vec!["10.20.0.53".parse::<IpAddr>().unwrap()];
+        let state = scoped::prepare(
+            &config.domains.include,
+            &config.dns.vpn_servers,
+            &directory.path().join("resolver"),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(scoped_dns_matches_config(Some(&state), false, &config).unwrap());
+        config.add_domain("grafana.company.com").unwrap();
+        assert!(!scoped_dns_matches_config(Some(&state), false, &config).unwrap());
+        config.remove_domain("grafana.company.com").unwrap();
+        config.dns.vpn_servers = vec!["10.20.0.54".parse().unwrap()];
+        assert!(!scoped_dns_matches_config(Some(&state), false, &config).unwrap());
+    }
+
+    #[test]
+    fn accepts_captured_dns_only_when_the_active_source_is_pushed() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("api.company.com").unwrap();
+        let servers = vec!["10.20.0.53".parse::<IpAddr>().unwrap()];
+        let state = scoped::prepare(
+            &config.domains.include,
+            &servers,
+            &directory.path().join("resolver"),
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(scoped_dns_matches_config(Some(&state), true, &config).unwrap());
+        assert!(!scoped_dns_matches_config(Some(&state), false, &config).unwrap());
+        config.dns.preserve_vpn_dns = false;
+        assert!(!scoped_dns_matches_config(Some(&state), true, &config).unwrap());
     }
 }

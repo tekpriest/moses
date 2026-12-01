@@ -10,8 +10,8 @@ use crate::{
     },
     network::NetworkInfo,
     routing::{
-        HostRouteIntent, MacRouteBackend, RouteBackend, RouteReconcileReport, plan_host_routes,
-        reconcile_host_routes,
+        HostRouteIntent, MacRouteBackend, RouteBackend, RouteReconcileReport, ensure_host_routes,
+        plan_host_routes, reconcile_host_routes,
     },
 };
 
@@ -54,6 +54,25 @@ pub async fn reconcile_configured_domains<R: DomainResolver, B: RouteBackend>(
     config: &Config,
     network: &NetworkInfo,
     runtime_dir: &Path,
+    resolver: &R,
+    route_backend: &B,
+) -> Result<SyncReport> {
+    reconcile_configured_domains_for_servers(
+        config,
+        network,
+        runtime_dir,
+        &config.dns.vpn_servers,
+        resolver,
+        route_backend,
+    )
+    .await
+}
+
+pub async fn reconcile_configured_domains_for_servers<R: DomainResolver, B: RouteBackend>(
+    config: &Config,
+    network: &NetworkInfo,
+    runtime_dir: &Path,
+    nameservers: &[IpAddr],
     resolver: &R,
     route_backend: &B,
 ) -> Result<SyncReport> {
@@ -121,7 +140,17 @@ pub async fn reconcile_configured_domains<R: DomainResolver, B: RouteBackend>(
         .min()
         .unwrap_or(config.general.dns_refresh_interval)
         .max(1);
-    let desired: Vec<HostRouteIntent> = plan_host_routes(&resolutions)?;
+    let mut desired: Vec<HostRouteIntent> = plan_host_routes(&resolutions)?;
+    let resolved_domains = resolutions
+        .iter()
+        .map(|resolution| resolution.domain.clone())
+        .collect::<Vec<_>>();
+    desired.extend(vpn_dns_route_intents(
+        config,
+        network,
+        &resolved_domains,
+        nameservers,
+    )?);
     let registry_path = runtime_dir.join("routes.toml");
     let routes = reconcile_host_routes(
         &registry_path,
@@ -137,15 +166,116 @@ pub async fn reconcile_configured_domains<R: DomainResolver, B: RouteBackend>(
     })
 }
 
+pub async fn prepare_vpn_dns_routes<B: RouteBackend>(
+    config: &Config,
+    network: &NetworkInfo,
+    runtime_dir: &Path,
+    route_backend: &B,
+) -> Result<RouteReconcileReport> {
+    prepare_vpn_dns_routes_for_servers(
+        config,
+        network,
+        runtime_dir,
+        &config.dns.vpn_servers,
+        route_backend,
+    )
+    .await
+}
+
+pub async fn prepare_vpn_dns_routes_for_servers<B: RouteBackend>(
+    config: &Config,
+    network: &NetworkInfo,
+    runtime_dir: &Path,
+    nameservers: &[IpAddr],
+    route_backend: &B,
+) -> Result<RouteReconcileReport> {
+    let domains = config
+        .domains
+        .include
+        .iter()
+        .map(|value| match plan_resolution(value) {
+            Ok(ResolutionPlan::QueryExact(domain)) => Ok(domain),
+            Ok(ResolutionPlan::ObserveWildcard(pattern)) => Err(anyhow::anyhow!(
+                "cannot prepare VPN DNS for wildcard {pattern}; configure exact hostnames"
+            )),
+            Err(error) => Err(error),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let desired = vpn_dns_route_intents(config, network, &domains, nameservers)?;
+    if desired.is_empty() {
+        return Ok(RouteReconcileReport::default());
+    }
+
+    ensure_host_routes(
+        &runtime_dir.join("routes.toml"),
+        route_backend,
+        &desired,
+        &network.vpn_interface,
+    )
+    .await
+}
+
+fn vpn_dns_route_intents(
+    config: &Config,
+    network: &NetworkInfo,
+    domains: &[String],
+    nameservers: &[IpAddr],
+) -> Result<Vec<HostRouteIntent>> {
+    if nameservers.is_empty() || domains.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    for address in nameservers {
+        if *address == network.vpn_server
+            || network.vpn_peer == Some(*address)
+            || network.physical_gateway == Some(*address)
+            || network.server_gateway == Some(*address)
+        {
+            bail!(
+                "VPN DNS server {address} collides with the VPN endpoint or physical gateway; refusing to alter the OpenVPN transport path"
+            );
+        }
+        let (enabled, supported) = if address.is_ipv4() {
+            (config.routing.ipv4, network.vpn_ipv4_supported)
+        } else {
+            (config.routing.ipv6, network.vpn_ipv6_supported)
+        };
+        if !enabled || !supported {
+            bail!(
+                "VPN DNS server {address} requires enabled and verified {} routing; refusing a physical-path DNS fallback",
+                if address.is_ipv4() { "IPv4" } else { "IPv6" }
+            );
+        }
+    }
+
+    Ok(nameservers
+        .iter()
+        .map(|address| HostRouteIntent {
+            address: *address,
+            domains: domains.to_vec(),
+        })
+        .collect())
+}
+
 pub async fn sync_configured_domains(
     config: &Config,
     network: &NetworkInfo,
     runtime_dir: &Path,
 ) -> Result<SyncReport> {
-    reconcile_configured_domains(
+    sync_configured_domains_for_servers(config, network, runtime_dir, &config.dns.vpn_servers).await
+}
+
+pub async fn sync_configured_domains_for_servers(
+    config: &Config,
+    network: &NetworkInfo,
+    runtime_dir: &Path,
+    nameservers: &[IpAddr],
+) -> Result<SyncReport> {
+    reconcile_configured_domains_for_servers(
         config,
         network,
         runtime_dir,
+        nameservers,
         &MacDomainResolver,
         &MacRouteBackend,
     )
@@ -165,7 +295,10 @@ mod tests {
         routing::{RouteBackend, owned_host_routes},
     };
 
-    use super::{DomainResolver, reconcile_configured_domains};
+    use super::{
+        DomainResolver, prepare_vpn_dns_routes, reconcile_configured_domains,
+        reconcile_configured_domains_for_servers,
+    };
 
     struct FakeResolver {
         addresses: BTreeMap<String, Vec<IpAddr>>,
@@ -283,6 +416,117 @@ mod tests {
         let owned = owned_host_routes(&directory.path().join("routes.toml")).unwrap();
         assert_eq!(owned.len(), 2);
         assert!(owned.iter().all(|route| route.interface == "utun4"));
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_server_gets_a_vpn_host_route_and_remains_in_reconciliation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("gitlab.com").unwrap();
+        config.dns.vpn_servers = vec!["10.8.0.53".parse().unwrap()];
+        let resolver = fake_resolver("gitlab.com", &["192.0.2.12"]);
+        let backend = FakeRoutes::default();
+
+        let report = reconcile_configured_domains(
+            &config,
+            &test_network(),
+            directory.path(),
+            &resolver,
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.routes.added.len(), 2);
+        assert_eq!(
+            backend
+                .routes
+                .lock()
+                .unwrap()
+                .get(&"10.8.0.53".parse().unwrap())
+                .unwrap(),
+            "utun4"
+        );
+        let owned = owned_host_routes(&directory.path().join("routes.toml")).unwrap();
+        let dns_route = owned
+            .iter()
+            .find(|route| route.address == "10.8.0.53".parse::<IpAddr>().unwrap())
+            .unwrap();
+        assert_eq!(dns_route.domains, vec!["gitlab.com"]);
+    }
+
+    #[tokio::test]
+    async fn pushed_dns_server_route_remains_owned_during_periodic_reconciliation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("gitlab.com").unwrap();
+        let nameservers = vec!["10.8.0.53".parse().unwrap()];
+        let resolver = fake_resolver("gitlab.com", &["192.0.2.12"]);
+        let backend = FakeRoutes::default();
+
+        reconcile_configured_domains_for_servers(
+            &config,
+            &test_network(),
+            directory.path(),
+            &nameservers,
+            &resolver,
+            &backend,
+        )
+        .await
+        .unwrap();
+        let report = reconcile_configured_domains_for_servers(
+            &config,
+            &test_network(),
+            directory.path(),
+            &nameservers,
+            &resolver,
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        assert!(report.routes.removed.is_empty());
+        assert_eq!(backend.routes.lock().unwrap().len(), 2);
+        assert!(
+            owned_host_routes(&directory.path().join("routes.toml"))
+                .unwrap()
+                .iter()
+                .any(|route| route.address == nameservers[0])
+        );
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_route_fails_closed_when_its_family_is_not_verified() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("gitlab.com").unwrap();
+        config.dns.vpn_servers = vec!["2001:db8::53".parse().unwrap()];
+        let backend = FakeRoutes::default();
+        let mut network = test_network();
+        network.vpn_ipv6_supported = false;
+
+        assert!(
+            prepare_vpn_dns_routes(&config, &network, directory.path(), &backend)
+                .await
+                .is_err()
+        );
+        assert!(backend.routes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vpn_dns_route_refuses_to_override_transport_or_physical_gateway() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.add_domain("gitlab.com").unwrap();
+        config.dns.vpn_servers = vec!["198.51.100.10".parse().unwrap()];
+        let backend = FakeRoutes::default();
+
+        assert!(
+            prepare_vpn_dns_routes(&config, &test_network(), directory.path(), &backend)
+                .await
+                .is_err()
+        );
+        assert!(backend.routes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

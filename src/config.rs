@@ -2,6 +2,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::Write,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -53,6 +54,7 @@ pub struct DnsConfig {
     pub mode: String,
     pub preserve_vpn_dns: bool,
     pub prevent_dns_leaks: bool,
+    pub vpn_servers: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -99,6 +101,7 @@ impl Default for DnsConfig {
             mode: "system".to_owned(),
             preserve_vpn_dns: true,
             prevent_dns_leaks: true,
+            vpn_servers: Vec::new(),
         }
     }
 }
@@ -164,6 +167,37 @@ impl Config {
         }
         if self.dns.mode != "system" {
             bail!("dns.mode currently supports only 'system'");
+        }
+        if !self.dns.vpn_servers.is_empty()
+            && (!self.dns.preserve_vpn_dns || !self.dns.prevent_dns_leaks)
+        {
+            bail!(
+                "dns.vpn_servers requires dns.preserve_vpn_dns and dns.prevent_dns_leaks to be enabled"
+            );
+        }
+        let mut dns_servers = std::collections::BTreeSet::new();
+        for address in &self.dns.vpn_servers {
+            let invalid = match address {
+                IpAddr::V4(address) => {
+                    address.is_unspecified()
+                        || address.is_loopback()
+                        || address.is_multicast()
+                        || address.is_broadcast()
+                        || address.is_link_local()
+                }
+                IpAddr::V6(address) => {
+                    address.is_unspecified()
+                        || address.is_loopback()
+                        || address.is_multicast()
+                        || address.segments()[0] & 0xffc0 == 0xfe80
+                }
+            };
+            if invalid {
+                bail!("dns.vpn_servers contains unusable address {address}");
+            }
+            if !dns_servers.insert(address) {
+                bail!("dns.vpn_servers contains duplicate address {address}");
+            }
         }
         let mut canonical_domains = Vec::new();
         for domain in &self.domains.include {
@@ -323,6 +357,23 @@ mod tests {
 
         config = Config::default();
         config.openvpn.management_port = 7505;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn validates_explicit_vpn_dns_servers_and_required_policy() {
+        let mut config = Config::default();
+        config.dns.vpn_servers = vec!["10.20.0.53".parse().unwrap()];
+        config.validate().unwrap();
+
+        config.dns.vpn_servers = vec!["127.0.0.1".parse().unwrap()];
+        assert!(config.validate().is_err());
+        config.dns.vpn_servers = vec!["fe80::53".parse().unwrap()];
+        assert!(config.validate().is_err());
+        config.dns.vpn_servers = vec!["10.20.0.53".parse().unwrap(); 2];
+        assert!(config.validate().is_err());
+        config.dns.vpn_servers = vec!["10.20.0.53".parse().unwrap()];
+        config.dns.prevent_dns_leaks = false;
         assert!(config.validate().is_err());
     }
 
